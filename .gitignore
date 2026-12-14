@@ -1,0 +1,18 @@
+# Personal chat data: never upload
+*.json
+!.claude/launch.json
+*.xlsx
+*.csv
+Takeout/
+Groups/
+
+# Python / environment
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Windows / editor
+desktop.ini
+Thumbs.db
+.claude/settings.local.json

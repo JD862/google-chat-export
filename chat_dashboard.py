@@ -1,0 +1,674 @@
+"""Local chart dashboard for Google Chat Takeout data.
+
+Run:
+    streamlit run chat_dashboard.py
+Then open http://localhost:8501 (Streamlit opens it for you).
+"""
+
+import json
+import re
+from collections import Counter
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from msg_json_conv import CHAT_GAP, format_gap, get_text, get_when
+
+def _newest_takeout_groups():
+    """The 'Groups' folder of the newest Takeout download in ~/Downloads, if any."""
+    found = sorted(Path.home().glob("Downloads/takeout-*/Takeout/Google Chat/Groups"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    return str(found[0]) if found else ""
+
+
+DEFAULT_GROUPS = _newest_takeout_groups()
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp")
+
+# One emoji = a base symbol plus any skin tone / variation selector, and
+# emojis glued together with zero-width joiners (👨‍👩‍👧 counts as 1). Flags are 2 letters.
+_EMOJI_BASE = "[\U0001F300-\U0001FAFF☀-➿⬀-⯿←-⇿⌀-⏿©®‼⁉™ℹ〰〽㊗㊙]"
+_EMOJI_MOD = "[️\U0001F3FB-\U0001F3FF]*"
+EMOJI_RE = re.compile(
+    rf"[\U0001F1E6-\U0001F1FF]{{2}}|{_EMOJI_BASE}{_EMOJI_MOD}(?:‍{_EMOJI_BASE}{_EMOJI_MOD})*"
+)
+
+
+def stretchy(word):
+    """Regex for a word where any letter may be held down longer.
+    'hello' -> h+e+l{2,}o+  so it matches hello, helloooo, hhheeelllooo
+    (but not 'helo': each run must be at least as long as in what you typed)."""
+    out = []
+    for ch, run in ((m.group(0)[0], len(m.group(0))) for m in re.finditer(r"(.)\1*", word)):
+        esc = re.escape(ch)
+        if ch.isalpha():
+            out.append(f"{esc}+" if run == 1 else f"{esc}{{{run},}}")
+        else:
+            out.append(esc * run)
+    return "".join(out)
+
+
+def count_words(text):
+    """Words with emojis taken out, and how many emojis there were.
+    'lol 😂😂' -> 1 word, 2 emojis.  'hi😂' -> 1 word, 1 emoji."""
+    emojis = len(EMOJI_RE.findall(text))
+    words = len(EMOJI_RE.sub(" ", text).split())
+    return {"words_plain": words, "emojis": emojis}
+WEEKDAYS =["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+st.set_page_config(page_title="Chat Charts", page_icon="💬", layout="wide")
+
+
+# ---------- loading ----------
+
+def list_chats(groups_dir):
+    """Every chat folder that has messages.json -> a readable label.
+    Not cached, so files added/restored show up on the next refresh."""
+    groups = Path(groups_dir)
+    infos = {}
+    skipped = []
+    for folder in sorted(groups.iterdir()):
+        if not folder.is_dir():
+            continue
+        if not (folder / "messages.json").exists():
+            skipped.append(folder.name)
+            continue
+        try:
+            info = json.loads((folder / "group_info.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+        infos[folder.name] = info
+
+    # "Me" = the person who is a member of the most chats
+    seen = Counter(m.get("name") for info in infos.values() for m in info.get("members", []))
+    me = seen.most_common(1)[0][0] if seen else ""
+
+    # Biggest chats first (file size is a quick stand-in for message count)
+    order = sorted(infos, key=lambda n: (groups / n / "messages.json").stat().st_size, reverse=True)
+    chats = {}
+    for name in order:
+        info = infos[name]
+        if info.get("name"):
+            label = f"Space: {info['name']}"
+        else:
+            others = [m.get("name", "?") for m in info.get("members", []) if m.get("name") != me]
+            label = "DM: " + (", ".join(others) or "just you")
+        chats[f"{label}  ({name})"] = str(groups / name / "messages.json")
+    return chats, me, skipped
+
+
+def load_messages(json_path):
+    """Re-reads the file if it changed since last time (size/mtime in the cache key)."""
+    stat = Path(json_path).stat()
+    return _load_messages(json_path, stat.st_size, stat.st_mtime)
+
+
+@st.cache_data
+def _load_messages(json_path, _size, _mtime):
+    """messages.json -> DataFrame with time (UTC), person, text."""
+    with open(json_path, encoding="utf-8") as f:
+        data = json.load(f)
+    rows = []
+    for msg in data.get("messages", []):
+        when = get_when(msg)
+        if not isinstance(when, datetime):
+            continue
+        files = msg.get("attached_files") or []
+        names = [(f.get("original_name") or f.get("export_name") or "").lower() for f in files]
+        rows.append({
+            "time": when,
+            "person": (msg.get("creator") or {}).get("name", "") or "(unknown)",
+            "text": get_text(msg),
+            "images": sum(n.endswith(IMAGE_EXTS) for n in names),
+            # Only what was typed: no "[Attachment: ...]" / "[Deleted]" labels
+            **count_words(msg.get("text") or ""),
+        })
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["time"] = pd.to_datetime(df["time"], utc=True)
+    return df.sort_values("time", kind="stable").reset_index(drop=True)
+
+
+# ---------- sidebar ----------
+
+st.sidebar.title("💬 Chat Charts")
+groups_dir = st.sidebar.text_input("Takeout 'Groups' folder", DEFAULT_GROUPS)
+if not Path(groups_dir).is_dir():
+    st.error("That folder doesn't exist. Paste the path to Takeout\\Google Chat\\Groups.")
+    st.stop()
+
+chats, me, skipped = list_chats(groups_dir)
+if not chats:
+    st.error("No chats with a messages.json found in that folder.")
+    st.stop()
+
+choice = st.sidebar.selectbox(f"Chat ({len(chats)} found)", list(chats))
+if skipped:
+    st.sidebar.warning(
+        f"{len(skipped)} folder(s) skipped because they have no messages.json "
+        "(was it moved?):\n\n" + "\n".join(f"- {s}" for s in skipped)
+    )
+local_offset = datetime.now().astimezone().utcoffset().total_seconds() / 3600
+tz_hours = st.sidebar.number_input(
+    "Time zone (hours from UTC)", min_value=-12.0, max_value=14.0,
+    value=float(local_offset), step=0.5,
+    help="Google stores times in UTC. This shifts them to your local time.",
+)
+gap_minutes = st.sidebar.number_input(
+    "Chat gap (minutes)", min_value=0.5, max_value=60.0,
+    value=CHAT_GAP.total_seconds() / 60, step=0.5,
+    help="Replies closer together than this count as time spent chatting. "
+         "Used by every chat-time number and chart.",
+)
+chat_gap = pd.Timedelta(minutes=gap_minutes)
+gap_label = f"{gap_minutes:g} min"
+emoji_mode = st.sidebar.radio(
+    "Word counts", ["Including emojis", "Excluding emojis"], horizontal=True,
+    help="Including: each emoji counts as one word. Excluding: emojis are ignored.",
+)
+
+df = load_messages(chats[choice])
+if df.empty:
+    st.warning("This chat has no messages.")
+    st.stop()
+
+df = df.copy()
+total_msgs = len(df)  # whole chat; df's index = message position (0-based, oldest first)
+df["words"] = df["words_plain"] + (df["emojis"] if emoji_mode == "Including emojis" else 0)
+df["local"] = df["time"].dt.tz_localize(None) + pd.Timedelta(minutes=int(tz_hours * 60))
+
+start, end = df["local"].min().date(), df["local"].max().date()
+date_range = st.sidebar.date_input("Date range", (start, end), min_value=start, max_value=end)
+if isinstance(date_range, tuple) and len(date_range) == 2:
+    lo, hi = date_range
+    df = df[(df["local"].dt.date >= lo) & (df["local"].dt.date <= hi)]
+
+all_people = df["person"].value_counts().index.tolist()
+people = st.sidebar.multiselect("People", all_people, default=all_people)
+if not people:
+    st.info("Pick at least one person.")
+    st.stop()
+
+# Gaps / chat time use the whole conversation (before the people filter),
+# so one person's filter doesn't invent fake gaps.
+df["gap"] = df["local"].diff()
+df["chat_secs"] = df["gap"].where((df["gap"] >= pd.Timedelta(0)) & (df["gap"] < chat_gap)).dt.total_seconds().fillna(0)
+view = df[df["person"].isin(people)].copy()
+
+view["month"] = view["local"].dt.to_period("M").dt.to_timestamp()
+view["day"] = view["local"].dt.normalize()
+view["hour"] = view["local"].dt.hour
+view["weekday"] = view["local"].dt.dayofweek.map(lambda d: WEEKDAYS[d])
+
+# ---------- headline numbers ----------
+
+st.title(choice.split("  (")[0])
+c1, c2, c3, c4, c5 = st.columns(5)
+c5.metric(
+    "Words" + (" (no emojis)" if emoji_mode == "Excluding emojis" else ""),
+    f"{int(view['words'].sum()):,}",
+    f"{int(view['emojis'].sum()):,} emojis", delta_color="off",
+)
+c1.metric("Messages", f"{len(view):,}")
+c2.metric("People", len(people))
+c3.metric(f"Chat time (gaps < {gap_label})", format_gap(timedelta(seconds=df["chat_secs"].sum())))
+busiest = view["day"].value_counts()
+c4.metric("Busiest day", busiest.index[0].strftime("%m/%d/%y"), f"{busiest.iloc[0]:,} messages")
+
+color = alt.Color("person:N", sort=all_people, legend=alt.Legend(title=None, orient="top"))
+
+# ---------- charts ----------
+
+left, right = st.columns(2)
+
+with left:
+    st.subheader("Messages per month")
+    monthly = view.groupby(["month", "person"]).size().reset_index(name="messages")
+    st.altair_chart(
+        alt.Chart(monthly).mark_bar().encode(
+            x=alt.X("yearmonth(month):O", title=None),
+            y=alt.Y("messages:Q", title="Messages"),
+            color=color,
+            tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "person", "messages"],
+        ),
+        use_container_width=True,
+    )
+
+with right:
+    st.subheader("Messages per person")
+    per_person = view["person"].value_counts().reset_index()
+    per_person.columns = ["person", "messages"]
+    st.altair_chart(
+        alt.Chart(per_person).mark_bar().encode(
+            x=alt.X("messages:Q", title="Messages"),
+            y=alt.Y("person:N", sort="-x", title=None),
+            color=alt.Color("person:N", sort=all_people, legend=None),
+            tooltip=["person", "messages"],
+        ),
+        use_container_width=True,
+    )
+
+st.subheader("Average messages per day, by month")
+# Messages in the month ÷ days of that month the data covers
+# (so a half-covered first/last month isn't dragged down)
+first_day, last_day = view["day"].min(), view["day"].max()
+avg = view.groupby(["month", "person"]).size().reset_index(name="messages")
+def _days_covered(m):
+    m_end = m + pd.offsets.MonthEnd(0)
+    return (min(m_end, last_day) - max(m, first_day)).days + 1
+avg["days"] = avg["month"].map(_days_covered)
+avg["per_day"] = (avg["messages"] / avg["days"]).round(1)
+avg_totals = avg.groupby("month", as_index=False)["per_day"].sum()
+bars = alt.Chart(avg).mark_bar().encode(
+    x=alt.X("yearmonth(month):O", title=None),
+    y=alt.Y("per_day:Q", title="Messages per day"),
+    color=color,
+    tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "person",
+             alt.Tooltip("per_day:Q", title="Avg per day"), alt.Tooltip("days:Q", title="Days counted")],
+)
+labels = alt.Chart(avg_totals).mark_text(dy=-6, fontSize=11).encode(
+    x="yearmonth(month):O", y="per_day:Q", text=alt.Text("per_day:Q", format=".0f"),
+)
+st.altair_chart(bars + labels, use_container_width=True)
+
+st.subheader(f"Words per month ({emoji_mode.lower()})")
+wpm = view.groupby(["month", "person"])["words"].sum().reset_index()
+wpm_totals = wpm.groupby("month", as_index=False)["words"].sum()
+st.altair_chart(
+    alt.Chart(wpm).mark_bar().encode(
+        x=alt.X("yearmonth(month):O", title=None),
+        y=alt.Y("words:Q", title="Words"),
+        color=color,
+        tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "person",
+                 alt.Tooltip("words:Q", title="Words", format=",")],
+    )
+    + alt.Chart(wpm_totals).mark_text(dy=-6, fontSize=11).encode(
+        x="yearmonth(month):O", y="words:Q", text=alt.Text("words:Q", format=","),
+    ),
+    use_container_width=True,
+)
+per_person_words = view.groupby("person")["words"].sum().sort_values(ascending=False)
+st.caption("Total words: " + " · ".join(f"{p} {n:,}" for p, n in per_person_words.items()))
+per_person_emojis = view.groupby("person")["emojis"].sum().sort_values(ascending=False)
+st.caption("Emojis sent: " + " · ".join(f"{p} {n:,}" for p, n in per_person_emojis.items()))
+
+st.subheader("Images sent per month")
+imgs = view[view["images"] > 0].groupby(["month", "person"])["images"].sum().reset_index()
+if imgs.empty:
+    st.caption("No images in this chat for the selected dates/people.")
+else:
+    img_totals = imgs.groupby("month", as_index=False)["images"].sum()
+    st.altair_chart(
+        alt.Chart(imgs).mark_bar().encode(
+            x=alt.X("yearmonth(month):O", title=None),
+            y=alt.Y("images:Q", title="Images"),
+            color=color,
+            tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "person", "images"],
+        )
+        + alt.Chart(img_totals).mark_text(dy=-6, fontSize=11).encode(
+            x="yearmonth(month):O", y="images:Q", text="images:Q",
+        ),
+        use_container_width=True,
+    )
+
+st.subheader("Messages per day")
+# One total per day; days with no messages count as 0 so the line drops to zero
+daily = view.groupby("day").size()
+daily = daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D"), fill_value=0)
+daily = daily.rename_axis("day").reset_index(name="messages")
+st.altair_chart(
+    alt.Chart(daily).mark_area(line=True, opacity=0.3).encode(
+        x=alt.X("day:T", title=None),
+        y=alt.Y("messages:Q", title="Messages"),
+        tooltip=[alt.Tooltip("day:T", title="Day"), "messages"],
+    ),
+    use_container_width=True,
+)
+
+st.subheader(f"Chat time per day (gaps < {gap_label})")
+# Sum of gaps under the chosen chat gap each day (same rule as the Chat time numbers above)
+ct_day = df[df["person"].isin(people)].copy()
+ct_day["day"] = ct_day["local"].dt.normalize()
+ct_day = ct_day.groupby("day")["chat_secs"].sum()
+ct_day = ct_day.reindex(pd.date_range(daily["day"].min(), daily["day"].max(), freq="D"), fill_value=0)
+ct_day = ct_day.rename_axis("day").reset_index(name="chat_secs")
+ct_day["hours"] = (ct_day["chat_secs"] / 3600).round(2)
+ct_day["chat time"] = ct_day["chat_secs"].map(lambda s: format_gap(timedelta(seconds=s)))
+st.altair_chart(
+    alt.Chart(ct_day).mark_area(line=True, opacity=0.3).encode(
+        x=alt.X("day:T", title=None),
+        y=alt.Y("hours:Q", title="Hours"),
+        tooltip=[alt.Tooltip("day:T", title="Day"), "chat time"],
+    ),
+    use_container_width=True,
+)
+
+st.subheader("Running total")
+measure = st.radio("Count", ["Messages", "Words", "Chat time (hours)"], horizontal=True,
+                   label_visibility="collapsed")
+src = df[df["person"].isin(people)].copy()  # df (not view) so chat time matches above
+src["day"] = src["local"].dt.normalize()
+src["value"] = {"Messages": 1, "Words": src["words"], "Chat time (hours)": src["chat_secs"] / 3600}[measure]
+all_days = pd.date_range(daily["day"].min(), daily["day"].max(), freq="D")
+# day × person table, missing days = 0, then add up over time
+per_day = src.pivot_table(index="day", columns="person", values="value", aggfunc="sum", fill_value=0)
+running = per_day.reindex(all_days, fill_value=0).cumsum()
+running = running[[p for p in all_people if p in running.columns]]
+if len(running.columns) > 1:
+    running["Total"] = running.sum(axis=1)
+run_long = running.rename_axis("day").reset_index().melt("day", var_name="person", value_name="total")
+run_long["total"] = run_long["total"].round(1 if measure.startswith("Chat") else 0)
+series = list(running.columns)
+st.altair_chart(
+    alt.Chart(run_long).mark_line().encode(
+        x=alt.X("day:T", title=None),
+        y=alt.Y("total:Q", title=f"Total {measure.lower()}"),
+        color=alt.Color("person:N", sort=series, legend=alt.Legend(title=None, orient="top")),
+        strokeDash=alt.condition(alt.datum.person == "Total", alt.value([5, 3]), alt.value([1, 0])),
+        tooltip=[alt.Tooltip("day:T", title="Day"), "person", alt.Tooltip("total:Q", title="Total", format=",")],
+    ),
+    use_container_width=True,
+)
+
+left, right = st.columns(2)
+
+with left:
+    st.subheader("Time of day")
+    hourly = view.groupby(["hour", "person"]).size().reset_index(name="messages")
+    st.altair_chart(
+        alt.Chart(hourly).mark_bar().encode(
+            x=alt.X("hour:O", title="Hour (local)"),
+            y=alt.Y("messages:Q", title="Messages"),
+            color=color,
+            tooltip=["hour", "person", "messages"],
+        ),
+        use_container_width=True,
+    )
+
+with right:
+    st.subheader(f"Chat time per month (gaps < {gap_label})")
+    ct = df[df["person"].isin(people)].copy()
+    ct["month"] = ct["local"].dt.to_period("M").dt.to_timestamp()
+    ct = ct.groupby("month")["chat_secs"].sum().reset_index()
+    ct["hours"] = (ct["chat_secs"] / 3600).round(1)
+    st.altair_chart(
+        alt.Chart(ct).mark_bar().encode(
+            x=alt.X("yearmonth(month):O", title=None),
+            y=alt.Y("hours:Q", title="Hours"),
+            tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "hours"],
+        ),
+        use_container_width=True,
+    )
+
+st.subheader("When you talk (weekday × hour)")
+heat = view.groupby(["weekday", "hour"]).size().reset_index(name="messages")
+# Row totals: all messages on each weekday, plus the average for one such day
+day_tot = view.groupby("weekday").size().reindex(WEEKDAYS, fill_value=0).rename_axis("weekday").reset_index(name="messages")
+span = pd.date_range(view["day"].min(), view["day"].max(), freq="D")
+n_days = pd.Series(span.dayofweek).map(lambda d: WEEKDAYS[d]).value_counts()
+day_tot["avg"] = (day_tot["messages"] / day_tot["weekday"].map(n_days).fillna(1)).round(0)
+
+# Two heatmaps side by side: hour-by-hour (wide) and the day's total (narrow),
+# each with its own colour scale. Same height and same kind of x axis, so the
+# weekday rows line up across both.
+HEAT_H = 240
+y_enc = alt.Y("weekday:O", sort=WEEKDAYS, title=None)
+
+hourly_map = alt.Chart(heat).mark_rect().encode(
+    x=alt.X("hour:O", title="Hour (local)", axis=alt.Axis(labelAngle=0)),
+    y=y_enc,
+    color=alt.Color("messages:Q", scale=alt.Scale(scheme="blues"), title="Messages",
+                    legend=alt.Legend(gradientLength=140)),
+    tooltip=["weekday", alt.Tooltip("hour:O", title="Hour"), "messages"],
+).properties(height=HEAT_H)
+
+day_tot["col"] = "Total"
+tot_tip = ["weekday", alt.Tooltip("messages:Q", title="Total", format=","),
+           alt.Tooltip("avg:Q", title="Avg per day", format=",")]
+tot_base = alt.Chart(day_tot).encode(
+    x=alt.X("col:O", title="Day total", axis=alt.Axis(labelAngle=0)),
+    y=alt.Y("weekday:O", sort=WEEKDAYS, title=None, axis=None),
+    tooltip=tot_tip,
+)
+total_map = (
+    tot_base.mark_rect().encode(
+        color=alt.Color("messages:Q", scale=alt.Scale(scheme="blues"), legend=None))
+    # dark text on light cells, white text on dark cells
+    + tot_base.mark_text(fontSize=11, fontWeight="bold").encode(
+        text=alt.Text("messages:Q", format=","),
+        # colour scale runs min..max, so the midpoint is where cells turn dark
+        color=alt.condition(alt.datum.messages > float(day_tot["messages"].min() + day_tot["messages"].max()) / 2,
+                            alt.value("white"), alt.value("black")))
+).properties(height=HEAT_H)
+
+hm_col, tot_col = st.columns([9, 1], gap="small")
+hm_col.altair_chart(hourly_map, use_container_width=True)
+tot_col.altair_chart(total_map, use_container_width=True)
+
+st.subheader(f"Average words per message ({emoji_mode.lower()})")
+words = view.groupby("person")["words"].mean().round(1).reset_index()
+st.altair_chart(
+    alt.Chart(words).mark_bar().encode(
+        x=alt.X("words:Q", title="Words"),
+        y=alt.Y("person:N", sort="-x", title=None),
+        color=alt.Color("person:N", sort=all_people, legend=None),
+        tooltip=["person", "words"],
+    ),
+    use_container_width=True,
+)
+
+with st.expander("🔍 Phrase search", expanded=False):
+    query = st.text_input(
+        "Phrase(s)", placeholder="e.g. lol   or compare several: lol, lmao, bruh",
+        help="Separate phrases with commas to compare them.",
+    )
+    o1, o2 = st.columns(2)
+    whole_word = o1.checkbox("Whole words only", value=True,
+                             help="On: 'lol' won't match 'lollipop'.")
+    match_case = o2.checkbox("Match case", value=False)
+    stretch = o1.checkbox("Match stretched words", value=False, key="ph_stretch",
+                          help="'hello' also finds 'hellooooo', 'heyyy' finds 'heyyyyyy', etc.")
+
+    phrases = [p.strip() for p in query.split(",") if p.strip()]
+    if phrases:
+        flags = 0 if match_case else re.IGNORECASE
+        hits = []
+        for p in phrases:
+            pat = r"\s+".join((stretchy if stretch else re.escape)(w) for w in p.split())
+            if whole_word:
+                pat = rf"(?<!\w){pat}(?!\w)"  # works even when the phrase starts/ends with punctuation
+            n = view["text"].fillna("").str.count(re.compile(pat, flags))
+            h = view.loc[n > 0, ["local", "month", "day", "person", "text"]].copy()
+            h["phrase"] = p
+            h["count"] = n[n > 0]
+            hits.append(h)
+        hits = pd.concat(hits, ignore_index=True)
+
+        if hits.empty:
+            st.info("No matches.")
+        else:
+            many = len(phrases) > 1
+            # Colour by phrase when comparing several, otherwise by person
+            group = "phrase" if many else "person"
+            gcolor = (alt.Color("phrase:N", sort=phrases, legend=alt.Legend(title=None, orient="top"))
+                      if many else color)
+
+            # headline numbers
+            cols = st.columns(min(len(phrases), 4) + 1)
+            cols[0].metric("Times said", f"{int(hits['count'].sum()):,}")
+            for c, p in zip(cols[1:], phrases[:4]):
+                c.metric(f"“{p}”", f"{int(hits.loc[hits['phrase'] == p, 'count'].sum()):,}")
+
+            g1, g2 = st.columns(2)
+            with g1:
+                st.markdown("**By person**")
+                bp = hits.groupby(["person", "phrase"])["count"].sum().reset_index()
+                st.altair_chart(
+                    alt.Chart(bp).mark_bar().encode(
+                        x=alt.X("count:Q", title="Times said"),
+                        y=alt.Y("person:N", sort="-x", title=None),
+                        color=gcolor if many else alt.Color("person:N", sort=all_people, legend=None),
+                        tooltip=["person", "phrase", "count"],
+                    ),
+                    use_container_width=True,
+                )
+            with g2:
+                st.markdown("**By month**")
+                bm = hits.groupby(["month", group])["count"].sum().reset_index()
+                st.altair_chart(
+                    alt.Chart(bm).mark_bar().encode(
+                        x=alt.X("yearmonth(month):O", title=None),
+                        y=alt.Y("count:Q", title="Times said"),
+                        color=gcolor,
+                        tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), group, "count"],
+                    ),
+                    use_container_width=True,
+                )
+
+            st.markdown("**Running total**")
+            rt = hits.pivot_table(index="day", columns=group, values="count", aggfunc="sum", fill_value=0)
+            rt = rt.reindex(pd.date_range(view["day"].min(), view["day"].max(), freq="D"), fill_value=0).cumsum()
+            rt = rt.rename_axis("day").reset_index().melt("day", var_name=group, value_name="total")
+            st.altair_chart(
+                alt.Chart(rt).mark_line().encode(
+                    x=alt.X("day:T", title=None),
+                    y=alt.Y("total:Q", title="Times said"),
+                    color=gcolor,
+                    tooltip=[alt.Tooltip("day:T", title="Day"), group, "total"],
+                ),
+                use_container_width=True,
+            )
+
+            st.markdown(f"**Messages ({len(hits):,})**")
+            st.dataframe(
+                hits.sort_values("local")[["local", "person", "phrase", "text"]]
+                    .rename(columns={"local": "time", "text": "message"}),
+                use_container_width=True, hide_index=True,
+            )
+
+with st.expander("🔎 Advanced search", expanded=False):
+    st.caption("Find words or phrases, even when they're split across several messages in a row. "
+               "Results show each match's position in the chat and when it was sent. No graphs.")
+    a_query = st.text_input("Search for", key="adv_q",
+                            placeholder="e.g.  good night   or   where are you")
+    a1, a2, a3 = st.columns([2, 1, 1])
+    a_mode = a1.radio("Match", ["Exact phrase", "All of the words", "Any of the words", "Regex"],
+                      horizontal=True, key="adv_mode",
+                      help="All of the words: every word must appear, in any order. "
+                           "Regex: a regular expression, for power users.")
+    a_span = a2.number_input("Across up to N messages", 1, 10, 1, key="adv_span",
+                             help="1 = inside a single message. 3 = the match can be spread over "
+                                  "3 messages in a row (e.g. 'good' … 'night').")
+    a_order_ok = a3.checkbox("Whole words only", True, key="adv_whole")
+    a_case = a3.checkbox("Match case", False, key="adv_case")
+    a_stretch = a3.checkbox("Match stretched words", False, key="adv_stretch",
+                            help="'hello' also finds 'hellooooo', 'heyyy' finds 'heyyyyyy', etc. "
+                                 "(not used in Regex mode)")
+    a_people = st.multiselect("Sent by", all_people, default=all_people, key="adv_people",
+                              help="The match must include at least one message from these people.")
+
+    terms = a_query.split() if a_mode in ("All of the words", "Any of the words") else [a_query.strip()]
+    terms = [t for t in terms if t]
+    rx = hl_rx = None
+    if terms and a_people:
+        def word(t):
+            # words of a phrase may be separated by any spacing, incl. a message break
+            p = r"\s+".join((stretchy if a_stretch else re.escape)(part) for part in t.split())
+            return rf"(?<!\w){p}(?!\w)" if a_order_ok else p
+
+        try:
+            if a_mode == "Regex":
+                pattern = terms[0]
+            elif a_mode == "All of the words":
+                pattern = r"\A" + "".join(rf"(?=[\s\S]*?{word(t)})" for t in terms)
+            elif a_mode == "Any of the words":
+                pattern = "|".join(word(t) for t in terms)
+            else:
+                pattern = word(terms[0])
+            flags = 0 if a_case else re.IGNORECASE
+            rx = re.compile(pattern, flags)
+            hl_rx = re.compile("|".join(word(t) for t in terms) if a_mode == "All of the words" else pattern, flags)
+        except re.error as e:
+            st.error(f"That regex isn't valid: {e}")
+    if terms and a_people and rx is not None:
+
+        # Work on the chat in order (date range applied, people filter NOT applied,
+        # so "messages in a row" really are consecutive in the conversation).
+        seq = df[["local", "person", "text"]].copy()
+        # line breaks inside one message become spaces, so ⏎ only ever means "next message"
+        seq["text"] = seq["text"].fillna("").str.replace(r"\s*\n\s*", " ", regex=True)
+        seq["pos"] = seq.index + 1
+        seq = seq.reset_index(drop=True)
+        n = len(seq)
+        by_sel = seq["person"].isin(a_people)
+
+        # matched[w][i] = window of w messages starting at i matches.
+        # A window counts only if it is the *smallest* one containing the match
+        # (neither of its two (w-1)-sized sub-windows already matches).
+        matched = {}
+        found = []
+        win_text = seq["text"]
+        win_sel = by_sel
+        for w in range(1, int(a_span) + 1):
+            if w > 1:
+                nxt = seq["text"].shift(-(w - 1))
+                win_text = win_text + "\n" + nxt.fillna("")
+                win_sel = win_sel | by_sel.shift(-(w - 1), fill_value=False)
+            m = win_text.map(lambda s: bool(rx.search(s)))
+            if w > 1:
+                m &= seq.index.to_series() <= n - w  # window must fit
+            matched[w] = m
+            minimal = m.copy()
+            if w > 1:
+                minimal &= ~matched[w - 1] & ~matched[w - 1].shift(-1, fill_value=False)
+            for i in seq.index[minimal & win_sel]:
+                found.append((i, w))
+
+        if not found:
+            st.info("No matches.")
+        else:
+            found.sort()
+            rows = []
+            for k, (i, w) in enumerate(found, 1):
+                chunk = seq.iloc[i:i + w]
+                joined = "\n".join(chunk["text"])
+                marked = hl_rx.sub(lambda mm: f"【{mm.group(0)}】", joined).replace("\n", "  ⏎  ")
+                first, last = int(chunk["pos"].iloc[0]), int(chunk["pos"].iloc[-1])
+                rows.append({
+                    "#": k,
+                    "Position": f"#{first:,}" if w == 1 else f"#{first:,}–{last:,}",
+                    "Through chat": f"{first / total_msgs:.0%}",
+                    "Date": chunk["local"].iloc[0].strftime("%a %b %d, %Y"),
+                    "Time": chunk["local"].iloc[0].strftime("%I:%M:%S %p").lstrip("0")
+                            + ("" if w == 1 else f" → {chunk['local'].iloc[-1].strftime('%I:%M:%S %p').lstrip('0')}"),
+                    "Sent by": " → ".join(chunk["person"]),
+                    "Messages": marked,
+                })
+            res = pd.DataFrame(rows)
+            multi = (res["Position"].str.contains("–")).sum()
+            st.markdown(
+                f"**{len(res):,} match{'es' if len(res) != 1 else ''}**"
+                + (f" ({multi:,} spread over several messages)" if multi else "")
+                + f" · out of {total_msgs:,} messages in the chat. "
+                "Matches are marked like 【this】; ⏎ is where one message ends and the next begins."
+            )
+            st.dataframe(
+                res, hide_index=True, use_container_width=True,
+                column_config={
+                    "#": st.column_config.NumberColumn(width="small"),
+                    "Position": st.column_config.TextColumn(
+                        help="Message number in the whole chat (#1 = the very first message)."),
+                    "Through chat": st.column_config.TextColumn(
+                        help="How far through the whole conversation this is."),
+                    "Messages": st.column_config.TextColumn(width="large"),
+                },
+            )
+
+with st.expander("Raw messages"):
+    st.dataframe(
+        view[["local", "person", "text"]].rename(columns={"local": "time"}),
+        use_container_width=True, hide_index=True,
+    )
