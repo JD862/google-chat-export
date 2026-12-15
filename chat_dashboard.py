@@ -1,12 +1,17 @@
-"""Local chart dashboard for Google Chat Takeout data.
+"""Chart dashboard for Google Chat Takeout data.
 
-Run:
-    streamlit run chat_dashboard.py
-Then open http://localhost:8501 (Streamlit opens it for you).
+On your computer:  python -m streamlit run chat_dashboard.py
+                   (reads the Takeout folder directly, or upload a chat)
+On Streamlit Cloud: upload a chat's messages.json, or a small .zip of its folder.
 """
 
 import json
+import os
 import re
+import shutil
+import sys
+import tempfile
+import zipfile
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -15,7 +20,8 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from msg_json_conv import CHAT_GAP, format_gap, get_text, get_when
+from msg_json_conv import CHAT_GAP, LOCAL_TZ, format_gap, get_text, get_when
+
 
 def _newest_takeout_groups():
     """The 'Groups' folder of the newest Takeout download in ~/Downloads, if any."""
@@ -25,6 +31,11 @@ def _newest_takeout_groups():
 
 
 DEFAULT_GROUPS = _newest_takeout_groups()
+# Reading a folder by path only makes sense on your own computer. On a hosted (Linux)
+# server it would let visitors point the app at the server's files, so it's upload only.
+ALLOW_FOLDER = (not os.environ.get("CHAT_CHARTS_UPLOAD_ONLY")
+                and (bool(DEFAULT_GROUPS) or sys.platform in ("win32", "darwin")))
+MAX_UNZIPPED = 500 * 1024 * 1024  # bytes, so one zip can't fill the server's disk
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp")
 
 # One emoji = a base symbol plus any skin tone / variation selector, and
@@ -83,7 +94,8 @@ def list_chats(groups_dir):
 
     # "Me" = the person who is a member of the most chats
     seen = Counter(m.get("name") for info in infos.values() for m in info.get("members", []))
-    me = seen.most_common(1)[0][0] if seen else ""
+    # (can't tell from a single chat, so then everyone is listed)
+    me = seen.most_common(1)[0][0] if seen and len(infos) > 1 else ""
 
     # Biggest chats first (file size is a quick stand-in for message count)
     order = sorted(infos, key=lambda n: (groups / n / "messages.json").stat().st_size, reverse=True)
@@ -99,13 +111,104 @@ def list_chats(groups_dir):
     return chats, me, skipped
 
 
+def _unzip_chats(upload, dest):
+    """Copy each chat folder in the zip (any folder with a messages.json) into dest."""
+    with zipfile.ZipFile(upload) as zf:
+        files = [i for i in zf.infolist() if not i.is_dir()]
+        parents = sorted({i.filename.rpartition("/")[0] for i in files
+                          if i.filename.rpartition("/")[2] == "messages.json"})
+        if not parents:
+            raise ValueError("no messages.json inside")
+        folders = {}
+        for n, parent in enumerate(parents, 1):
+            name = re.sub(r"[^\w\- ]+", "_", parent.rpartition("/")[2]) or "chat"
+            folders[parent] = dest / (f"{name} {n}" if (dest / name).exists() else name)
+            folders[parent].mkdir()
+        left = MAX_UNZIPPED
+        for info in files:
+            parent, _, name = info.filename.rpartition("/")
+            # only plain file names, so nothing can be written outside dest
+            if parent not in folders or not name or re.search(r'[\\:]', name) or name == "..":
+                continue
+            with zf.open(info) as src, open(folders[parent] / name, "wb") as out:
+                while chunk := src.read(1 << 20):
+                    left -= len(chunk)
+                    if left < 0:
+                        raise ValueError(f"more than {MAX_UNZIPPED >> 20} MB when unzipped")
+                    out.write(chunk)
+
+
+def _check_chat(folder):
+    """Raise ValueError if messages.json isn't a chat; fill in a missing group_info.json."""
+    with open(folder / "messages.json", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        raise ValueError("not a Google Chat messages.json")
+    if not (folder / "group_info.json").exists():
+        names = Counter((m.get("creator") or {}).get("name") for m in data["messages"])
+        names.pop(None, None)
+        info = {"members": [{"name": n} for n, _ in names.most_common(5)]}
+        (folder / "group_info.json").write_text(json.dumps(info), encoding="utf-8")
+
+
+def save_uploads(uploads):
+    """Put uploaded files in a temp folder laid out like Takeout's 'Groups' folder.
+    Each browser session gets its own folder, deleted when the session ends."""
+    key = tuple(u.file_id for u in uploads)
+    if st.session_state.get("upload_key") == key:
+        return st.session_state["upload_dir"].name, st.session_state["upload_errors"]
+    tmp = tempfile.TemporaryDirectory(prefix="chat_charts_", ignore_cleanup_errors=True)
+    root, errors = Path(tmp.name), []
+    infos = [u for u in uploads if u.name.lower().startswith("group_info")]
+    chats_up = [u for u in uploads if u not in infos]
+    for n, up in enumerate(chats_up, 1):
+        stage = root / f".stage{n}"
+        stage.mkdir()
+        try:
+            if up.name.lower().endswith(".zip"):
+                _unzip_chats(up, stage)
+            else:
+                folder = stage / (re.sub(r"[^\w\- ]+", "_", Path(up.name).stem) or "chat")
+                folder.mkdir()
+                (folder / "messages.json").write_bytes(up.getbuffer())
+                if len(infos) == 1 and len(chats_up) == 1:
+                    (folder / "group_info.json").write_bytes(infos[0].getbuffer())
+            for folder in sorted(stage.iterdir()):
+                _check_chat(folder)
+                target = root / folder.name
+                folder.rename(root / f"{folder.name} {n}" if target.exists() else target)
+        except (ValueError, OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as e:
+            errors.append(f"{up.name}: {e}")
+        shutil.rmtree(stage, ignore_errors=True)
+    st.session_state.update(upload_key=key, upload_dir=tmp, upload_errors=errors)
+    return tmp.name, errors
+
+
+@st.cache_data(show_spinner=False, max_entries=5000, ttl="1h")
+def thumb_uri(path, _mtime):
+    """Small JPEG preview of an image file as a data: URI (None if it can't be read)."""
+    import base64
+    import io
+    from PIL import Image
+    try:
+        with Image.open(path) as im:
+            im.seek(0)  # first frame of GIFs / animated WebP
+            im = im.convert("RGB")
+            im.thumbnail((160, 160))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=70)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return None
+
+
 def load_messages(json_path):
     """Re-reads the file if it changed since last time (size/mtime in the cache key)."""
     stat = Path(json_path).stat()
     return _load_messages(json_path, stat.st_size, stat.st_mtime)
 
 
-@st.cache_data
+@st.cache_data(max_entries=8, ttl="1h", show_spinner="Reading messages…")
 def _load_messages(json_path, _size, _mtime):
     """messages.json -> DataFrame with time (UTC), person, text."""
     with open(json_path, encoding="utf-8") as f:
@@ -122,6 +225,10 @@ def _load_messages(json_path, _size, _mtime):
             "person": (msg.get("creator") or {}).get("name", "") or "(unknown)",
             "text": get_text(msg),
             "images": sum(n.endswith(IMAGE_EXTS) for n in names),
+            # File names of the images, as saved next to messages.json in the export
+            # (.name: never a path, so a file can't point outside its chat folder)
+            "image_files": [Path(f["export_name"]).name for f, n in zip(files, names)
+                            if n.endswith(IMAGE_EXTS) and f.get("export_name")],
             # Only what was typed: no "[Attachment: ...]" / "[Deleted]" labels
             **count_words(msg.get("text") or ""),
         })
@@ -135,14 +242,36 @@ def _load_messages(json_path, _size, _mtime):
 # ---------- sidebar ----------
 
 st.sidebar.title("💬 Chat Charts")
-groups_dir = st.sidebar.text_input("Takeout 'Groups' folder", DEFAULT_GROUPS)
-if not Path(groups_dir).is_dir():
-    st.error("That folder doesn't exist. Paste the path to Takeout\\Google Chat\\Groups.")
-    st.stop()
+use_folder = ALLOW_FOLDER and st.sidebar.radio(
+    "Chats from", ["Takeout folder", "Upload"], horizontal=True) == "Takeout folder"
+if use_folder:
+    groups_dir = st.sidebar.text_input("Takeout 'Groups' folder", DEFAULT_GROUPS)
+    if not groups_dir or not Path(groups_dir).is_dir():
+        st.error("That folder doesn't exist. Paste the path to Takeout\\Google Chat\\Groups.")
+        st.stop()
+else:
+    uploads = st.sidebar.file_uploader(
+        "Upload a chat", type=["json", "zip"], accept_multiple_files=True,
+        help="A chat's messages.json, or a .zip of its folder to include pictures.")
+    if not uploads:
+        st.title("💬 Chat Charts")
+        st.markdown(
+            "Upload a Google Chat export in the sidebar to see its charts.\n\n"
+            "1. Get your data from [Google Takeout](https://takeout.google.com) "
+            "(select only **Google Chat**) and unzip it.\n"
+            "2. Open `Takeout/Google Chat/Groups` and pick a chat's folder.\n"
+            "3. Upload its `messages.json`. To see pictures too, zip that one folder and "
+            "upload the zip instead (200 MB at most).\n\n"
+            "Uploads are kept in a temporary folder for your session only. "
+            "They do go to the server running this app.")
+        st.stop()
+    groups_dir, upload_errors = save_uploads(uploads)
+    for err in upload_errors:
+        st.sidebar.error(f"Couldn't read {err}")
 
 chats, me, skipped = list_chats(groups_dir)
 if not chats:
-    st.error("No chats with a messages.json found in that folder.")
+    st.error("No chats with a messages.json found.")
     st.stop()
 
 choice = st.sidebar.selectbox(f"Chat ({len(chats)} found)", list(chats))
@@ -151,7 +280,9 @@ if skipped:
         f"{len(skipped)} folder(s) skipped because they have no messages.json "
         "(was it moved?):\n\n" + "\n".join(f"- {s}" for s in skipped)
     )
-local_offset = datetime.now().astimezone().utcoffset().total_seconds() / 3600
+# A hosted server's own clock is UTC, so uploads default to Pacific like the converter
+local_offset = datetime.now(None if use_folder else LOCAL_TZ).astimezone(
+    None if use_folder else LOCAL_TZ).utcoffset().total_seconds() / 3600
 tz_hours = st.sidebar.number_input(
     "Time zone (hours from UTC)", min_value=-12.0, max_value=14.0,
     value=float(local_offset), step=0.5,
@@ -181,6 +312,7 @@ df["words"] = df["words_plain"] + (df["emojis"] if emoji_mode == "Including emoj
 df["local"] = df["time"].dt.tz_localize(None) + pd.Timedelta(minutes=int(tz_hours * 60))
 
 start, end = df["local"].min().date(), df["local"].max().date()
+export_time = df["local"].max()  # most recent message in the whole chat = when the export was taken
 date_range = st.sidebar.date_input("Date range", (start, end), min_value=start, max_value=end)
 if isinstance(date_range, tuple) and len(date_range) == 2:
     lo, hi = date_range
@@ -217,6 +349,43 @@ c2.metric("People", len(people))
 c3.metric(f"Chat time (gaps < {gap_label})", format_gap(timedelta(seconds=df["chat_secs"].sum())))
 busiest = view["day"].value_counts()
 c4.metric("Busiest day", busiest.index[0].strftime("%m/%d/%y"), f"{busiest.iloc[0]:,} messages")
+
+# ---------- activity streaks ----------
+# A day is "active" if at least one message (from the selected people) was sent that day.
+active = pd.DatetimeIndex(sorted(view["day"].unique()))
+span_days = (active[-1] - active[0]).days + 1
+# Group consecutive days into runs: a new run starts wherever the gap isn't exactly 1 day.
+run_id = (active.to_series().diff() != pd.Timedelta(days=1)).cumsum()
+runs = active.to_series().groupby(run_id.values).agg(["first", "last", "size"])
+best = runs.loc[runs["size"].idxmax()]
+# "Now" = the export date: the day of the chat's most recent message
+# (a Takeout is a snapshot, it can't know about later days).
+as_of = export_time.normalize()
+last_run = runs.iloc[-1]
+# Still "current" if the last run reaches that day, or the day before (that day may be partial).
+current = int(last_run["size"]) if last_run["last"] >= as_of - pd.Timedelta(days=1) else 0
+
+
+def fmt_run(first, last):
+    return f"{first:%m/%d/%y} – {last:%m/%d/%y}" if first != last else f"{first:%m/%d/%y}"
+
+
+s1, s2, s3, s4, _ = st.columns(5)
+s4.metric("Export date", f"{export_time:%m/%d/%y}",
+          f"at {export_time:%I:%M %p}".replace(" 0", " "), delta_color="off",
+          help="Date of the most recent message in this chat, used as the export date. "
+               "Current streak is counted up to this day.")
+s1.metric("Days active", f"{len(active):,}",
+          f"of {span_days:,} days ({len(active) / span_days:.0%})", delta_color="off",
+          help="Days with at least one message, out of every day from the first message to the last.")
+s2.metric("Longest streak", f"{int(best['size']):,} day{'s' if best['size'] != 1 else ''}",
+          fmt_run(best["first"], best["last"]), delta_color="off",
+          help="Most days in a row with at least one message.")
+s3.metric("Current streak", f"{current:,} day{'s' if current != 1 else ''}",
+          f"since {last_run['first']:%m/%d/%y}" if current else f"last active {active[-1]:%m/%d/%y}",
+          delta_color="normal" if current else "off",
+          help=f"Days in a row up to the export date ({as_of:%m/%d/%y}). "
+               "A Takeout is a snapshot, so days after you downloaded it aren't counted.")
 
 color = alt.Color("person:N", sort=all_people, legend=alt.Legend(title=None, orient="top"))
 
@@ -567,11 +736,17 @@ with st.expander("🔎 Advanced search", expanded=False):
     a_stretch = a3.checkbox("Match stretched words", False, key="adv_stretch",
                             help="'hello' also finds 'hellooooo', 'heyyy' finds 'heyyyyyy', etc. "
                                  "(not used in Regex mode)")
-    a_people = st.multiselect("Sent by", all_people, default=all_people, key="adv_people",
+    b1, b2 = st.columns([3, 1])
+    a_people = b1.multiselect("Sent by", all_people, default=all_people, key="adv_people",
                               help="The match must include at least one message from these people.")
+    a_img = b2.radio("Images", ["Any", "Has images", "No images"], key="adv_img",
+                     help="Has images: the match includes a photo, GIF or sticker. "
+                          "Leave the search box empty to list every image sent.")
+    a_thumbs = b2.checkbox("Show image previews", True, key="adv_thumbs")
 
     terms = a_query.split() if a_mode in ("All of the words", "Any of the words") else [a_query.strip()]
     terms = [t for t in terms if t]
+    images_only = not terms and a_img == "Has images"  # empty search = list all images
     rx = hl_rx = None
     if terms and a_people:
         def word(t):
@@ -593,17 +768,18 @@ with st.expander("🔎 Advanced search", expanded=False):
             hl_rx = re.compile("|".join(word(t) for t in terms) if a_mode == "All of the words" else pattern, flags)
         except re.error as e:
             st.error(f"That regex isn't valid: {e}")
-    if terms and a_people and rx is not None:
+    if a_people and ((terms and rx is not None) or images_only):
 
         # Work on the chat in order (date range applied, people filter NOT applied,
         # so "messages in a row" really are consecutive in the conversation).
-        seq = df[["local", "person", "text"]].copy()
+        seq = df[["local", "person", "text", "images", "image_files"]].copy()
         # line breaks inside one message become spaces, so ⏎ only ever means "next message"
         seq["text"] = seq["text"].fillna("").str.replace(r"\s*\n\s*", " ", regex=True)
         seq["pos"] = seq.index + 1
         seq = seq.reset_index(drop=True)
         n = len(seq)
         by_sel = seq["person"].isin(a_people)
+        has_img = seq["images"] > 0
 
         # matched[w][i] = window of w messages starting at i matches.
         # A window counts only if it is the *smallest* one containing the match
@@ -612,33 +788,55 @@ with st.expander("🔎 Advanced search", expanded=False):
         found = []
         win_text = seq["text"]
         win_sel = by_sel
-        for w in range(1, int(a_span) + 1):
+        win_img = has_img
+        for w in range(1, 2 if images_only else int(a_span) + 1):
             if w > 1:
                 nxt = seq["text"].shift(-(w - 1))
                 win_text = win_text + "\n" + nxt.fillna("")
                 win_sel = win_sel | by_sel.shift(-(w - 1), fill_value=False)
-            m = win_text.map(lambda s: bool(rx.search(s)))
+                win_img = win_img | has_img.shift(-(w - 1), fill_value=False)
+            if images_only:
+                # every image message, from the chosen senders
+                m = has_img & by_sel
+            else:
+                m = win_text.map(lambda s: bool(rx.search(s)))
             if w > 1:
                 m &= seq.index.to_series() <= n - w  # window must fit
             matched[w] = m
             minimal = m.copy()
             if w > 1:
                 minimal &= ~matched[w - 1] & ~matched[w - 1].shift(-1, fill_value=False)
-            for i in seq.index[minimal & win_sel]:
+            keep = minimal & win_sel
+            if a_img == "Has images":
+                keep &= win_img
+            elif a_img == "No images":
+                keep &= ~win_img
+            for i in seq.index[keep]:
                 found.append((i, w))
 
         if not found:
             st.info("No matches.")
         else:
             found.sort()
+            chat_dir = Path(chats[choice]).parent
+            THUMB_CAP = 300  # previews are embedded in the page, so keep it bounded
             rows = []
             for k, (i, w) in enumerate(found, 1):
                 chunk = seq.iloc[i:i + w]
                 joined = "\n".join(chunk["text"])
-                marked = hl_rx.sub(lambda mm: f"【{mm.group(0)}】", joined).replace("\n", "  ⏎  ")
+                marked = hl_rx.sub(lambda mm: f"【{mm.group(0)}】", joined) if hl_rx else joined
+                marked = marked.replace("\n", "  ⏎  ")
                 first, last = int(chunk["pos"].iloc[0]), int(chunk["pos"].iloc[-1])
+                img_files = [f for fs in chunk["image_files"] for f in fs]
+                preview = None
+                if a_thumbs and img_files and k <= THUMB_CAP:
+                    p = chat_dir / img_files[0]
+                    if p.exists():
+                        preview = thumb_uri(str(p), p.stat().st_mtime)
                 rows.append({
                     "#": k,
+                    "Image": preview,
+                    "Images": len(img_files),
                     "Position": f"#{first:,}" if w == 1 else f"#{first:,}–{last:,}",
                     "Through chat": f"{first / total_msgs:.0%}",
                     "Date": chunk["local"].iloc[0].strftime("%a %b %d, %Y"),
@@ -646,19 +844,38 @@ with st.expander("🔎 Advanced search", expanded=False):
                             + ("" if w == 1 else f" → {chunk['local'].iloc[-1].strftime('%I:%M:%S %p').lstrip('0')}"),
                     "Sent by": " → ".join(chunk["person"]),
                     "Messages": marked,
+                    "Files": ", ".join(img_files),
                 })
             res = pd.DataFrame(rows)
             multi = (res["Position"].str.contains("–")).sum()
+            n_img = int(res["Images"].sum())
+            if images_only:
+                summary = f"**{len(res):,} message{'s' if len(res) != 1 else ''} with images** ({n_img:,} images)"
+            else:
+                summary = (f"**{len(res):,} match{'es' if len(res) != 1 else ''}**"
+                           + (f" ({multi:,} spread over several messages)" if multi else "")
+                           + (f" · {n_img:,} images" if n_img else ""))
             st.markdown(
-                f"**{len(res):,} match{'es' if len(res) != 1 else ''}**"
-                + (f" ({multi:,} spread over several messages)" if multi else "")
-                + f" · out of {total_msgs:,} messages in the chat. "
-                "Matches are marked like 【this】; ⏎ is where one message ends and the next begins."
+                summary + f" · out of {total_msgs:,} messages in the chat. "
+                + ("" if images_only else
+                   "Matches are marked like 【this】; ⏎ is where one message ends and the next begins.")
             )
+            if a_thumbs and len(res) > THUMB_CAP and n_img:
+                st.caption(f"Image previews shown for the first {THUMB_CAP} results.")
+            # Hide image columns when nothing in the results has an image
+            if not n_img:
+                res = res.drop(columns=["Image", "Images", "Files"])
+            elif not a_thumbs:
+                res = res.drop(columns=["Image"])
             st.dataframe(
                 res, hide_index=True, use_container_width=True,
                 column_config={
                     "#": st.column_config.NumberColumn(width="small"),
+                    "Image": st.column_config.ImageColumn(
+                        "Image", width="small", help="Preview of the first image in the match."),
+                    "Images": st.column_config.NumberColumn(width="small", help="Images in this match."),
+                    "Files": st.column_config.TextColumn(
+                        help="File names in the Takeout chat folder, next to messages.json."),
                     "Position": st.column_config.TextColumn(
                         help="Message number in the whole chat (#1 = the very first message)."),
                     "Through chat": st.column_config.TextColumn(
@@ -667,8 +884,82 @@ with st.expander("🔎 Advanced search", expanded=False):
                 },
             )
 
+            # ---- larger image gallery, one tile per image, paged ----
+            if a_thumbs and n_img:
+                tiles = []
+                for k, (i, w) in enumerate(found, 1):
+                    chunk = seq.iloc[i:i + w]
+                    for _, r in chunk.iterrows():
+                        for f in r["image_files"]:
+                            tiles.append((k, chat_dir / f, r["local"], r["person"]))
+                tiles = [t for t in tiles if t[1].exists()]
+                if not tiles:
+                    st.caption("No pictures to show: the image files aren't next to messages.json. "
+                               "Upload a .zip of the chat's folder to see them.")
+                PER_PAGE = 24
+                pages = max(1, (len(tiles) - 1) // PER_PAGE + 1)
+                g1, g2 = st.columns([3, 1])
+                g1.markdown(f"**Image gallery** · {len(tiles):,} images")
+                page = g2.number_input(f"Page (of {pages})", 1, pages, 1, key="adv_gallery_page") if pages > 1 else 1
+                grid = st.columns(6)
+                for j, (k, p, when, who) in enumerate(tiles[(page - 1) * PER_PAGE: page * PER_PAGE]):
+                    with grid[j % 6]:
+                        uri = thumb_uri(str(p), p.stat().st_mtime) if p.exists() else None
+                        if uri:
+                            st.image(uri, use_column_width=True)
+                        else:
+                            st.caption(f"(can't preview {p.name})")
+                        st.caption(f"#{k} · {when:%m/%d/%y %I:%M %p} · {who.split()[0]}")
+
+@st.cache_data(show_spinner="Preparing export…", max_entries=4, ttl="1h")
+def export_bytes(raw: pd.DataFrame, fmt: str) -> bytes:
+    """The raw-messages table as CSV / Excel / JSON bytes (cached per filtered table)."""
+    if fmt == "csv":
+        return raw.to_csv(index=False).encode("utf-8-sig")  # BOM so Excel shows emojis right
+    if fmt == "json":
+        out = raw.copy()
+        out["Date/Time"] = out["Date/Time"].dt.strftime("%Y-%m-%d %H:%M:%S")
+        return out.to_json(orient="records", force_ascii=False, indent=1).encode("utf-8")
+    # Excel: strip control characters openpyxl refuses, cap at Excel's cell limit
+    import io
+    out = raw.copy()
+    for col in ("Person", "Message", "Image files"):
+        out[col] = (out[col].astype(str)
+                    .str.replace(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", regex=True)
+                    .str.slice(0, 32767))
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        out.to_excel(xw, index=False, sheet_name="Messages")
+        ws = xw.sheets["Messages"]
+        for letter, width in zip("ABCDEF", (20, 22, 80, 8, 40, 8)):
+            ws.column_dimensions[letter].width = width
+        ws.freeze_panes = "A2"
+    return buf.getvalue()
+
+
 with st.expander("Raw messages"):
-    st.dataframe(
-        view[["local", "person", "text"]].rename(columns={"local": "time"}),
-        use_container_width=True, hide_index=True,
-    )
+    raw = pd.DataFrame({
+        "Date/Time": view["local"].dt.floor("s"),
+        "Person": view["person"],
+        "Message": view["text"].fillna(""),
+        "Images": view["images"],
+        "Image files": view["image_files"].map(", ".join),
+        "Position": view.index + 1,  # message number in the whole chat
+    })
+    st.dataframe(raw, use_container_width=True, hide_index=True,
+                 column_config={"Date/Time": st.column_config.DatetimeColumn(format="MM/DD/YY h:mm:ss a")})
+
+    st.caption(f"Export the {len(raw):,} messages above (current date range and people filters, "
+               f"times in UTC{tz_hours:+g}).")
+    safe = re.sub(r"[^\w\- ]+", "", choice.split("  (")[0]).strip().replace(" ", "_") or "chat"
+    fname = f"{safe}_{raw['Date/Time'].min():%Y%m%d}-{raw['Date/Time'].max():%Y%m%d}"
+    e1, e2, e3, _ = st.columns([1, 1, 1, 3])
+    e1.download_button("⬇️ CSV", export_bytes(raw, "csv"), f"{fname}.csv", "text/csv",
+                       use_container_width=True)
+    e2.download_button("⬇️ JSON", export_bytes(raw, "json"), f"{fname}.json", "application/json",
+                       use_container_width=True)
+    if e3.toggle("Excel", key="raw_xlsx", help="Turn on to build the .xlsx. Big chats can take up to a minute "
+                                           "(about 40 s for 95,000 messages); CSV also opens in Excel."):
+        e3.download_button("⬇️ Excel", export_bytes(raw, "xlsx"), f"{fname}.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           use_container_width=True)

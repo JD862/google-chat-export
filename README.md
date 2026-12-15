@@ -28,10 +28,20 @@ A Streamlit dashboard for any chat in the Takeout `Groups` folder:
   stretched words (`hello` → `hellooooo`), shows position and date of each match
 
 ```powershell
-pip install streamlit pandas altair openpyxl
+pip install -r requirements.txt
 python -m streamlit run chat_dashboard.py
 ```
 
-Then set the Takeout `Groups` folder path in the sidebar.
+Then set the Takeout `Groups` folder path in the sidebar, or switch to **Upload**.
+
+### On Streamlit Community Cloud
+
+1. At [share.streamlit.io](https://share.streamlit.io), create an app from this repo:
+   branch `main`, main file `chat_dashboard.py`, and Python **3.13** under Advanced settings.
+2. Open the app and upload a chat's `messages.json`, or a `.zip` of that one chat folder
+   to include pictures (200 MB at most).
+
+The hosted app is upload only. Uploads go to a temporary folder for that browser session.
+They do leave your computer, so keep the app private if you use it for real chats.
 
 > Chat exports (`*.json`, `*.xlsx`) are git-ignored so personal messages are never committed.
