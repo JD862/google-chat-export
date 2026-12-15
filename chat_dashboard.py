@@ -5,6 +5,7 @@ On your computer:  python -m streamlit run chat_dashboard.py
 On Streamlit Cloud: upload a chat's messages.json, or a small .zip of its folder.
 """
 
+import io
 import json
 import os
 import re
@@ -36,6 +37,8 @@ DEFAULT_GROUPS = _newest_takeout_groups()
 ALLOW_FOLDER = (not os.environ.get("CHAT_CHARTS_UPLOAD_ONLY")
                 and (bool(DEFAULT_GROUPS) or sys.platform in ("win32", "darwin")))
 MAX_UNZIPPED = 500 * 1024 * 1024  # bytes, so one zip can't fill the server's disk
+# Picking a whole folder needs Streamlit 1.49 or newer
+CAN_UPLOAD_FOLDER = tuple(int(n) for n in st.__version__.split(".")[:2]) >= (1, 49)
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp")
 
 # One emoji = a base symbol plus any skin tone / variation selector, and
@@ -111,31 +114,36 @@ def list_chats(groups_dir):
     return chats, me, skipped
 
 
-def _unzip_chats(upload, dest):
-    """Copy each chat folder in the zip (any folder with a messages.json) into dest."""
-    with zipfile.ZipFile(upload) as zf:
-        files = [i for i in zf.infolist() if not i.is_dir()]
-        parents = sorted({i.filename.rpartition("/")[0] for i in files
-                          if i.filename.rpartition("/")[2] == "messages.json"})
-        if not parents:
-            raise ValueError("no messages.json inside")
-        folders = {}
-        for n, parent in enumerate(parents, 1):
-            name = re.sub(r"[^\w\- ]+", "_", parent.rpartition("/")[2]) or "chat"
-            folders[parent] = dest / (f"{name} {n}" if (dest / name).exists() else name)
-            folders[parent].mkdir()
-        left = MAX_UNZIPPED
-        for info in files:
-            parent, _, name = info.filename.rpartition("/")
-            # only plain file names, so nothing can be written outside dest
-            if parent not in folders or not name or re.search(r'[\\:]', name) or name == "..":
-                continue
-            with zf.open(info) as src, open(folders[parent] / name, "wb") as out:
-                while chunk := src.read(1 << 20):
+def _copy_chats(files, dest, limit=None):
+    """Copy each chat folder (any folder with a messages.json) into dest.
+    files: (path with "/" separators, function that opens it) for every file."""
+    files = [(*path.rpartition("/")[::2], opener) for path, opener in files]
+    parents = sorted({parent for parent, name, _ in files if name == "messages.json"})
+    if not parents:
+        raise ValueError("no messages.json inside")
+    folders = {}
+    for n, parent in enumerate(parents, 1):
+        name = re.sub(r"[^\w\- ]+", "_", parent.rpartition("/")[2]) or "chat"
+        folders[parent] = dest / (f"{name} {n}" if (dest / name).exists() else name)
+        folders[parent].mkdir()
+    left = limit
+    for parent, name, opener in files:
+        # only plain file names, so nothing can be written outside dest
+        if parent not in folders or not name or re.search(r'[\\:]', name) or name == "..":
+            continue
+        with opener() as src, open(folders[parent] / name, "wb") as out:
+            while chunk := src.read(1 << 20):
+                if limit:
                     left -= len(chunk)
                     if left < 0:
-                        raise ValueError(f"more than {MAX_UNZIPPED >> 20} MB when unzipped")
-                    out.write(chunk)
+                        raise ValueError(f"more than {limit >> 20} MB when unzipped")
+                out.write(chunk)
+
+
+def _unzip_chats(upload, dest):
+    with zipfile.ZipFile(upload) as zf:
+        _copy_chats([(i.filename, lambda i=i: zf.open(i)) for i in zf.infolist() if not i.is_dir()],
+                    dest, MAX_UNZIPPED)
 
 
 def _check_chat(folder):
@@ -159,6 +167,17 @@ def save_uploads(uploads):
         return st.session_state["upload_dir"].name, st.session_state["upload_errors"]
     tmp = tempfile.TemporaryDirectory(prefix="chat_charts_", ignore_cleanup_errors=True)
     root, errors = Path(tmp.name), []
+    in_folder = [u for u in uploads if "/" in u.name]  # from the folder picker: "DM x/messages.json"
+    if in_folder:
+        try:
+            _copy_chats([(u.name, lambda u=u: io.BytesIO(u.getbuffer())) for u in in_folder], root)
+            for folder in sorted(root.iterdir()):
+                _check_chat(folder)
+        except (ValueError, OSError) as e:
+            errors.append(f"that folder: {e}")
+            shutil.rmtree(root, ignore_errors=True)
+            root.mkdir(exist_ok=True)
+        uploads = [u for u in uploads if u not in in_folder]
     infos = [u for u in uploads if u.name.lower().startswith("group_info")]
     chats_up = [u for u in uploads if u not in infos]
     for n, up in enumerate(chats_up, 1):
@@ -250,9 +269,19 @@ if use_folder:
         st.error("That folder doesn't exist. Paste the path to Takeout\\Google Chat\\Groups.")
         st.stop()
 else:
-    uploads = st.sidebar.file_uploader(
-        "Upload a chat", type=["json", "zip"], accept_multiple_files=True,
-        help="A chat's messages.json, or a .zip of its folder to include pictures.")
+    as_folder = CAN_UPLOAD_FOLDER and st.sidebar.radio(
+        "What to upload", ["File or zip", "Folder (with pictures)"], horizontal=True,
+    ) == "Folder (with pictures)"
+    if as_folder:
+        uploads = st.sidebar.file_uploader(
+            "Upload a chat folder", type=["json", *(e[1:] for e in IMAGE_EXTS)],
+            accept_multiple_files="directory", key="up_folder",
+            help="Pick one chat's folder from Takeout/Google Chat/Groups, not the whole Groups "
+                 "folder. Videos and other files are skipped.")
+    else:
+        uploads = st.sidebar.file_uploader(
+            "Upload a chat", type=["json", "zip"], accept_multiple_files=True, key="up_files",
+            help="A chat's messages.json, or a .zip of its folder to include pictures.")
     if not uploads:
         st.title("💬 Chat Charts")
         st.markdown(
@@ -260,8 +289,11 @@ else:
             "1. Get your data from [Google Takeout](https://takeout.google.com) "
             "(select only **Google Chat**) and unzip it.\n"
             "2. Open `Takeout/Google Chat/Groups` and pick a chat's folder.\n"
-            "3. Upload its `messages.json`. To see pictures too, zip that one folder and "
-            "upload the zip instead (200 MB at most).\n\n"
+            "3. Upload its `messages.json`. To see pictures too, "
+            + ("choose **Folder** in the sidebar and pick that chat's folder. Folders with "
+               "hundreds of MB of pictures may be too much for a hosted app.\n\n"
+               if CAN_UPLOAD_FOLDER else
+               "zip that one folder and upload the zip instead (200 MB at most).\n\n") +
             "Uploads are kept in a temporary folder for your session only. "
             "They do go to the server running this app.")
         st.stop()
@@ -737,7 +769,9 @@ with st.expander("🔎 Advanced search", expanded=False):
                             help="'hello' also finds 'hellooooo', 'heyyy' finds 'heyyyyyy', etc. "
                                  "(not used in Regex mode)")
     b1, b2 = st.columns([3, 1])
-    a_people = b1.multiselect("Sent by", all_people, default=all_people, key="adv_people",
+    a_people = b1.multiselect("Sent by", all_people, default=all_people,
+                              # new key per chat, so switching chats starts with everyone again
+                              key="adv_people:" + choice + "|".join(sorted(all_people)),
                               help="The match must include at least one message from these people.")
     a_img = b2.radio("Images", ["Any", "Has images", "No images"], key="adv_img",
                      help="Has images: the match includes a photo, GIF or sticker. "
@@ -895,18 +929,18 @@ with st.expander("🔎 Advanced search", expanded=False):
                 tiles = [t for t in tiles if t[1].exists()]
                 if not tiles:
                     st.caption("No pictures to show: the image files aren't next to messages.json. "
-                               "Upload a .zip of the chat's folder to see them.")
+                               "Upload the chat's folder or a .zip of it to see them.")
                 PER_PAGE = 24
                 pages = max(1, (len(tiles) - 1) // PER_PAGE + 1)
                 g1, g2 = st.columns([3, 1])
                 g1.markdown(f"**Image gallery** · {len(tiles):,} images")
-                page = g2.number_input(f"Page (of {pages})", 1, pages, 1, key="adv_gallery_page") if pages > 1 else 1
+                page = g2.number_input(f"Page (of {pages})", 1, pages, 1, key=f"adv_gallery_page:{pages}") if pages > 1 else 1
                 grid = st.columns(6)
                 for j, (k, p, when, who) in enumerate(tiles[(page - 1) * PER_PAGE: page * PER_PAGE]):
                     with grid[j % 6]:
                         uri = thumb_uri(str(p), p.stat().st_mtime) if p.exists() else None
                         if uri:
-                            st.image(uri, use_column_width=True)
+                            st.image(uri)
                         else:
                             st.caption(f"(can't preview {p.name})")
                         st.caption(f"#{k} · {when:%m/%d/%y %I:%M %p} · {who.split()[0]}")
