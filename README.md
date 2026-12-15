@@ -37,7 +37,7 @@ Then set the Takeout `Groups` folder path in the sidebar, or switch to **Upload*
 ### On Streamlit Community Cloud
 
 1. At [share.streamlit.io](https://share.streamlit.io), create an app from this repo:
-   branch `main`, main file `chat_dashboard.py`, and Python **3.13** under Advanced settings.
+   branch `main`, main file `chat_dashboard.py`, any Python from 3.10 to 3.14.
 2. Open the app and upload a chat's `messages.json`, or a `.zip` of that one chat folder
    to include pictures (200 MB at most).
 
