@@ -15,6 +15,7 @@ import tempfile
 import zipfile
 from collections import Counter
 from datetime import datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 
 import altair as alt
@@ -38,7 +39,10 @@ ALLOW_FOLDER = (not os.environ.get("CHAT_CHARTS_UPLOAD_ONLY")
                 and (bool(DEFAULT_GROUPS) or sys.platform in ("win32", "darwin")))
 MAX_UNZIPPED = 500 * 1024 * 1024  # bytes, so one zip can't fill the server's disk
 # Picking a whole folder needs Streamlit 1.49 or newer
-CAN_UPLOAD_FOLDER = tuple(int(n) for n in st.__version__.split(".")[:2]) >= (1, 49)
+ST_VERSION = tuple(int(n) for n in st.__version__.split(".")[:2])
+CAN_UPLOAD_FOLDER = ST_VERSION >= (1, 49)
+# Newer Streamlit renamed the "fill the page width" option
+FULL_WIDTH = {"width": "stretch"} if ST_VERSION >= (1, 55) else {"use_container_width": True}
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp")
 
 # One emoji = a base symbol plus any skin tone / variation selector, and
@@ -51,16 +55,23 @@ EMOJI_RE = re.compile(
 
 
 def stretchy(word):
-    """Regex for a word where any letter may be held down longer.
+    """Regex for a word where any letter or emoji may be held down longer.
     'hello' -> h+e+l{2,}o+  so it matches hello, helloooo, hhheeelllooo
-    (but not 'helo': each run must be at least as long as in what you typed)."""
+    (but not 'helo': each run must be at least as long as in what you typed).
+    A run of the same emoji counts as one match: 😂 matches all of 😂😂😂."""
     out = []
-    for ch, run in ((m.group(0)[0], len(m.group(0))) for m in re.finditer(r"(.)\1*", word)):
-        esc = re.escape(ch)
-        if ch.isalpha():
-            out.append(f"{esc}+" if run == 1 else f"{esc}{{{run},}}")
+    units = [m.group(0) for m in re.finditer(rf"{EMOJI_RE.pattern}|.", word, re.DOTALL)]
+    for unit, same in groupby(units):
+        run = len(list(same))
+        if EMOJI_RE.fullmatch(unit):
+            # an emoji can be several characters, and its invisible "colour" mark is optional
+            one = "(?:" + "".join(re.escape(c) + "\ufe0f?" for c in unit if c != "\ufe0f") + ")"
         else:
-            out.append(esc * run)
+            one = re.escape(unit)
+            if not unit.isalpha():
+                out.append(one * run)
+                continue
+        out.append(f"{one}+" if run == 1 else f"{one}{{{run},}}")
     return "".join(out)
 
 
@@ -435,7 +446,7 @@ with left:
             color=color,
             tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "person", "messages"],
         ),
-        use_container_width=True,
+        **FULL_WIDTH,
     )
 
 with right:
@@ -449,7 +460,7 @@ with right:
             color=alt.Color("person:N", sort=all_people, legend=None),
             tooltip=["person", "messages"],
         ),
-        use_container_width=True,
+        **FULL_WIDTH,
     )
 
 st.subheader("Average messages per day, by month")
@@ -473,7 +484,7 @@ bars = alt.Chart(avg).mark_bar().encode(
 labels = alt.Chart(avg_totals).mark_text(dy=-6, fontSize=11).encode(
     x="yearmonth(month):O", y="per_day:Q", text=alt.Text("per_day:Q", format=".0f"),
 )
-st.altair_chart(bars + labels, use_container_width=True)
+st.altair_chart(bars + labels, **FULL_WIDTH)
 
 st.subheader(f"Words per month ({emoji_mode.lower()})")
 wpm = view.groupby(["month", "person"])["words"].sum().reset_index()
@@ -489,7 +500,7 @@ st.altair_chart(
     + alt.Chart(wpm_totals).mark_text(dy=-6, fontSize=11).encode(
         x="yearmonth(month):O", y="words:Q", text=alt.Text("words:Q", format=","),
     ),
-    use_container_width=True,
+    **FULL_WIDTH,
 )
 per_person_words = view.groupby("person")["words"].sum().sort_values(ascending=False)
 st.caption("Total words: " + " · ".join(f"{p} {n:,}" for p, n in per_person_words.items()))
@@ -512,7 +523,7 @@ else:
         + alt.Chart(img_totals).mark_text(dy=-6, fontSize=11).encode(
             x="yearmonth(month):O", y="images:Q", text="images:Q",
         ),
-        use_container_width=True,
+        **FULL_WIDTH,
     )
 
 st.subheader("Messages per day")
@@ -526,7 +537,7 @@ st.altair_chart(
         y=alt.Y("messages:Q", title="Messages"),
         tooltip=[alt.Tooltip("day:T", title="Day"), "messages"],
     ),
-    use_container_width=True,
+    **FULL_WIDTH,
 )
 
 st.subheader(f"Chat time per day (gaps < {gap_label})")
@@ -544,7 +555,7 @@ st.altair_chart(
         y=alt.Y("hours:Q", title="Hours"),
         tooltip=[alt.Tooltip("day:T", title="Day"), "chat time"],
     ),
-    use_container_width=True,
+    **FULL_WIDTH,
 )
 
 st.subheader("Running total")
@@ -571,7 +582,7 @@ st.altair_chart(
         strokeDash=alt.condition(alt.datum.person == "Total", alt.value([5, 3]), alt.value([1, 0])),
         tooltip=[alt.Tooltip("day:T", title="Day"), "person", alt.Tooltip("total:Q", title="Total", format=",")],
     ),
-    use_container_width=True,
+    **FULL_WIDTH,
 )
 
 left, right = st.columns(2)
@@ -586,7 +597,7 @@ with left:
             color=color,
             tooltip=["hour", "person", "messages"],
         ),
-        use_container_width=True,
+        **FULL_WIDTH,
     )
 
 with right:
@@ -601,7 +612,7 @@ with right:
             y=alt.Y("hours:Q", title="Hours"),
             tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), "hours"],
         ),
-        use_container_width=True,
+        **FULL_WIDTH,
     )
 
 st.subheader("When you talk (weekday × hour)")
@@ -646,8 +657,8 @@ total_map = (
 ).properties(height=HEAT_H)
 
 hm_col, tot_col = st.columns([9, 1], gap="small")
-hm_col.altair_chart(hourly_map, use_container_width=True)
-tot_col.altair_chart(total_map, use_container_width=True)
+hm_col.altair_chart(hourly_map, **FULL_WIDTH)
+tot_col.altair_chart(total_map, **FULL_WIDTH)
 
 st.subheader(f"Average words per message ({emoji_mode.lower()})")
 words = view.groupby("person")["words"].mean().round(1).reset_index()
@@ -658,7 +669,7 @@ st.altair_chart(
         color=alt.Color("person:N", sort=all_people, legend=None),
         tooltip=["person", "words"],
     ),
-    use_container_width=True,
+    **FULL_WIDTH,
 )
 
 with st.expander("🔍 Phrase search", expanded=False):
@@ -671,7 +682,7 @@ with st.expander("🔍 Phrase search", expanded=False):
                              help="On: 'lol' won't match 'lollipop'.")
     match_case = o2.checkbox("Match case", value=False)
     stretch = o1.checkbox("Match stretched words", value=False, key="ph_stretch",
-                          help="'hello' also finds 'hellooooo', 'heyyy' finds 'heyyyyyy', etc.")
+                          help="'hello' also finds 'hellooooo', '😂' counts '😂😂😂' as one, etc.")
 
     phrases = [p.strip() for p in query.split(",") if p.strip()]
     if phrases:
@@ -714,7 +725,7 @@ with st.expander("🔍 Phrase search", expanded=False):
                         color=gcolor if many else alt.Color("person:N", sort=all_people, legend=None),
                         tooltip=["person", "phrase", "count"],
                     ),
-                    use_container_width=True,
+                    **FULL_WIDTH,
                 )
             with g2:
                 st.markdown("**By month**")
@@ -726,7 +737,7 @@ with st.expander("🔍 Phrase search", expanded=False):
                         color=gcolor,
                         tooltip=[alt.Tooltip("yearmonth(month):T", title="Month"), group, "count"],
                     ),
-                    use_container_width=True,
+                    **FULL_WIDTH,
                 )
 
             st.markdown("**Running total**")
@@ -740,14 +751,14 @@ with st.expander("🔍 Phrase search", expanded=False):
                     color=gcolor,
                     tooltip=[alt.Tooltip("day:T", title="Day"), group, "total"],
                 ),
-                use_container_width=True,
+                **FULL_WIDTH,
             )
 
             st.markdown(f"**Messages ({len(hits):,})**")
             st.dataframe(
                 hits.sort_values("local")[["local", "person", "phrase", "text"]]
                     .rename(columns={"local": "time", "text": "message"}),
-                use_container_width=True, hide_index=True,
+                **FULL_WIDTH, hide_index=True,
             )
 
 with st.expander("🔎 Advanced search", expanded=False):
@@ -766,7 +777,7 @@ with st.expander("🔎 Advanced search", expanded=False):
     a_order_ok = a3.checkbox("Whole words only", True, key="adv_whole")
     a_case = a3.checkbox("Match case", False, key="adv_case")
     a_stretch = a3.checkbox("Match stretched words", False, key="adv_stretch",
-                            help="'hello' also finds 'hellooooo', 'heyyy' finds 'heyyyyyy', etc. "
+                            help="'hello' also finds 'hellooooo', '😂' counts '😂😂😂' as one, etc. "
                                  "(not used in Regex mode)")
     b1, b2 = st.columns([3, 1])
     a_people = b1.multiselect("Sent by", all_people, default=all_people,
@@ -854,14 +865,17 @@ with st.expander("🔎 Advanced search", expanded=False):
             found.sort()
             chat_dir = Path(chats[choice]).parent
             THUMB_CAP = 300  # previews are embedded in the page, so keep it bounded
+            # plain lists: much faster than slicing the table once per match
+            texts, whens, whos, poss, pics = (
+                seq[c].tolist() for c in ("text", "local", "person", "pos", "image_files"))
             rows = []
             for k, (i, w) in enumerate(found, 1):
-                chunk = seq.iloc[i:i + w]
-                joined = "\n".join(chunk["text"])
+                j = i + w - 1  # last message of the match
+                joined = "\n".join(texts[i:i + w])
                 marked = hl_rx.sub(lambda mm: f"【{mm.group(0)}】", joined) if hl_rx else joined
                 marked = marked.replace("\n", "  ⏎  ")
-                first, last = int(chunk["pos"].iloc[0]), int(chunk["pos"].iloc[-1])
-                img_files = [f for fs in chunk["image_files"] for f in fs]
+                first, last = poss[i], poss[j]
+                img_files = [f for fs in pics[i:i + w] for f in fs]
                 preview = None
                 if a_thumbs and img_files and k <= THUMB_CAP:
                     p = chat_dir / img_files[0]
@@ -873,10 +887,10 @@ with st.expander("🔎 Advanced search", expanded=False):
                     "Images": len(img_files),
                     "Position": f"#{first:,}" if w == 1 else f"#{first:,}–{last:,}",
                     "Through chat": f"{first / total_msgs:.0%}",
-                    "Date": chunk["local"].iloc[0].strftime("%a %b %d, %Y"),
-                    "Time": chunk["local"].iloc[0].strftime("%I:%M:%S %p").lstrip("0")
-                            + ("" if w == 1 else f" → {chunk['local'].iloc[-1].strftime('%I:%M:%S %p').lstrip('0')}"),
-                    "Sent by": " → ".join(chunk["person"]),
+                    "Date": whens[i].strftime("%a %b %d, %Y"),
+                    "Time": whens[i].strftime("%I:%M:%S %p").lstrip("0")
+                            + ("" if w == 1 else f" → {whens[j].strftime('%I:%M:%S %p').lstrip('0')}"),
+                    "Sent by": " → ".join(whos[i:i + w]),
                     "Messages": marked,
                     "Files": ", ".join(img_files),
                 })
@@ -902,7 +916,7 @@ with st.expander("🔎 Advanced search", expanded=False):
             elif not a_thumbs:
                 res = res.drop(columns=["Image"])
             st.dataframe(
-                res, hide_index=True, use_container_width=True,
+                res, hide_index=True, **FULL_WIDTH,
                 column_config={
                     "#": st.column_config.NumberColumn(width="small"),
                     "Image": st.column_config.ImageColumn(
@@ -922,10 +936,9 @@ with st.expander("🔎 Advanced search", expanded=False):
             if a_thumbs and n_img:
                 tiles = []
                 for k, (i, w) in enumerate(found, 1):
-                    chunk = seq.iloc[i:i + w]
-                    for _, r in chunk.iterrows():
-                        for f in r["image_files"]:
-                            tiles.append((k, chat_dir / f, r["local"], r["person"]))
+                    for m_i in range(i, i + w):
+                        for f in pics[m_i]:
+                            tiles.append((k, chat_dir / f, whens[m_i], whos[m_i]))
                 tiles = [t for t in tiles if t[1].exists()]
                 if not tiles:
                     st.caption("No pictures to show: the image files aren't next to messages.json. "
@@ -980,7 +993,7 @@ with st.expander("Raw messages"):
         "Image files": view["image_files"].map(", ".join),
         "Position": view.index + 1,  # message number in the whole chat
     })
-    st.dataframe(raw, use_container_width=True, hide_index=True,
+    st.dataframe(raw, **FULL_WIDTH, hide_index=True,
                  column_config={"Date/Time": st.column_config.DatetimeColumn(format="MM/DD/YY h:mm:ss a")})
 
     st.caption(f"Export the {len(raw):,} messages above (current date range and people filters, "
@@ -989,11 +1002,11 @@ with st.expander("Raw messages"):
     fname = f"{safe}_{raw['Date/Time'].min():%Y%m%d}-{raw['Date/Time'].max():%Y%m%d}"
     e1, e2, e3, _ = st.columns([1, 1, 1, 3])
     e1.download_button("⬇️ CSV", export_bytes(raw, "csv"), f"{fname}.csv", "text/csv",
-                       use_container_width=True)
+                       **FULL_WIDTH)
     e2.download_button("⬇️ JSON", export_bytes(raw, "json"), f"{fname}.json", "application/json",
-                       use_container_width=True)
+                       **FULL_WIDTH)
     if e3.toggle("Excel", key="raw_xlsx", help="Turn on to build the .xlsx. Big chats can take up to a minute "
                                            "(about 40 s for 95,000 messages); CSV also opens in Excel."):
         e3.download_button("⬇️ Excel", export_bytes(raw, "xlsx"), f"{fname}.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           use_container_width=True)
+                           **FULL_WIDTH)
