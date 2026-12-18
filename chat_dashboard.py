@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -32,7 +33,55 @@ def _newest_takeout_groups():
     return str(found[0]) if found else ""
 
 
-DEFAULT_GROUPS = _newest_takeout_groups()
+# Last Takeout folder picked on this computer (kept in your home folder, not in the repo)
+SETTINGS_FILE = Path.home() / ".chat_charts.json"
+
+
+def _remembered_folder():
+    try:
+        folder = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")).get("takeout_folder", "")
+        return folder if folder and Path(folder).is_dir() else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def find_groups(folder):
+    """The Groups folder (the one holding one folder per chat) inside whatever was picked:
+    the takeout-... download, Takeout, Google Chat, Groups, or a single chat's folder."""
+    p = Path(folder.strip().strip('"')) if folder else None
+    if not p or not p.is_dir():
+        return None
+    if (p / "messages.json").is_file():  # a single chat folder
+        return p.parent
+    for sub in ("", "Groups", "Google Chat/Groups", "Takeout/Google Chat/Groups",
+                "*/Takeout/Google Chat/Groups", "*/Google Chat/Groups"):
+        for cand in (sorted(p.glob(sub)) if "*" in sub else [p / sub]):
+            if cand.is_dir() and any(cand.glob("*/messages.json")):
+                return cand
+    return None
+
+
+def pick_folder():
+    """Open the normal Windows/Mac folder picker on this computer. Runs in its own process
+    so it can't freeze the app. Returns "" if cancelled or if there's no screen."""
+    code = ("import tkinter as tk; from tkinter import filedialog; r = tk.Tk(); r.withdraw(); "
+            "r.attributes('-topmost', True); "
+            "print(filedialog.askdirectory(parent=r, title='Pick your Google Takeout folder') or '')")
+    try:
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             timeout=600, encoding="utf-8")
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _browse_clicked():
+    folder = pick_folder()
+    if folder:
+        st.session_state["takeout_folder"] = str(Path(folder))
+
+
+DEFAULT_GROUPS = _remembered_folder() or _newest_takeout_groups()
 # Reading a folder by path only makes sense on your own computer. On a hosted (Linux)
 # server it would let visitors point the app at the server's files, so it's upload only.
 ALLOW_FOLDER = (not os.environ.get("CHAT_CHARTS_UPLOAD_ONLY")
@@ -275,10 +324,30 @@ st.sidebar.title("💬 Chat Charts")
 use_folder = ALLOW_FOLDER and st.sidebar.radio(
     "Chats from", ["Takeout folder", "Upload"], horizontal=True) == "Takeout folder"
 if use_folder:
-    groups_dir = st.sidebar.text_input("Takeout 'Groups' folder", DEFAULT_GROUPS)
-    if not groups_dir or not Path(groups_dir).is_dir():
-        st.error("That folder doesn't exist. Paste the path to Takeout\\Google Chat\\Groups.")
+    st.session_state.setdefault("takeout_folder", DEFAULT_GROUPS)
+    picked = st.sidebar.text_input("Takeout folder", key="takeout_folder",
+                                   help="The whole Takeout download works: the takeout-… folder, "
+                                        "Takeout, Google Chat or Groups. Or paste a path.")
+    st.sidebar.button("📁 Browse…", on_click=_browse_clicked, **FULL_WIDTH,
+                      help="Pick the folder in a window (it may open behind your browser).")
+    groups_dir = find_groups(picked)
+    if not groups_dir:
+        st.title("💬 Chat Charts")
+        st.error("No Google Chat messages found in that folder." if picked.strip() else
+                 "Pick your Google Takeout folder to start.")
+        st.markdown(
+            "Click **Browse…** in the sidebar and pick the folder you unzipped from "
+            "[Google Takeout](https://takeout.google.com) (the `takeout-…` folder is fine). "
+            "Or paste its path in the box.\n\n"
+            "If Takeout split your download into several zips, unzip them all into one folder "
+            "so every chat's pictures are in the same place.")
         st.stop()
+    if str(groups_dir) != picked:
+        st.sidebar.caption(f"Chats found in `{groups_dir}`")
+    try:  # remember it for next time
+        SETTINGS_FILE.write_text(json.dumps({"takeout_folder": picked}), encoding="utf-8")
+    except OSError:
+        pass
 else:
     as_folder = CAN_UPLOAD_FOLDER and st.sidebar.radio(
         "What to upload", ["File or zip", "Folder (with pictures)"], horizontal=True,
